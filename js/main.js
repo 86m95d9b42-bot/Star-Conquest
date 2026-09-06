@@ -13,19 +13,31 @@
   let downInfo = null; // {x,y,time,planet}
   let fleetDraft = null; // { fromId, toId, counts }
   let rafRunning = false;
+  let lastFrameIsPortrait = null; // tracks orientation across resizes so a real flip (not just a resize) re-fits the camera
 
   const $ = (sel) => document.querySelector(sel);
   const el = (id) => document.getElementById(id);
 
   // ---------------- Fixed-aspect device frame ----------------
-  // The whole app (every screen) renders inside an 18:9 (2:1) portrait
-  // frame, letterboxed within whatever the real viewport is — so
-  // layout is consistent across devices instead of stretching to fill
-  // odd aspect ratios. Sized in JS rather than pure CSS aspect-ratio
-  // because clamping BOTH dimensions against the real viewport (true
-  // "contain" letterboxing) isn't reliable across browsers with CSS
-  // alone.
-  const FRAME_ASPECT = 9 / 18;
+  // The whole app (every screen) renders inside a fixed-aspect frame,
+  // letterboxed within whatever the real viewport is — so layout is
+  // consistent across devices instead of stretching to fill odd aspect
+  // ratios. Sized in JS rather than pure CSS aspect-ratio because
+  // clamping BOTH dimensions against the real viewport (true "contain"
+  // letterboxing) isn't reliable across browsers with CSS alone.
+  //
+  // Phones get the original narrow 9:18 portrait frame. Tablets (shorter
+  // viewport side >= TABLET_MIN_SIDE, checked orientation-independently
+  // so it works the same in portrait or landscape) get a squarer ~4:3
+  // frame instead, in whichever orientation the device is actually held.
+  // css/style.css's rotate-overlay media query and the orientation lock
+  // below use this same threshold to decide who stays portrait-only.
+  const TABLET_MIN_SIDE = 768; // matches the classic iPad's 768x1024 short side
+  function isTabletClass(vw, vh) { return Math.min(vw, vh) >= TABLET_MIN_SIDE; }
+  function frameAspectFor(vw, vh) {
+    if (!isTabletClass(vw, vh)) return 9 / 18;
+    return vw >= vh ? 4 / 3 : 3 / 4;
+  }
   function fitStage() {
     // Read the small (toolbars-always-visible) viewport via #vh-probe
     // rather than window.innerWidth/innerHeight — those change as a
@@ -35,13 +47,14 @@
     const probe = el('vh-probe');
     const vw = probe ? probe.clientWidth : window.innerWidth;
     const vh = probe ? probe.clientHeight : window.innerHeight;
+    const frameAspect = frameAspectFor(vw, vh);
     let w, h;
-    if (vw / vh > FRAME_ASPECT) {
+    if (vw / vh > frameAspect) {
       h = vh;
-      w = h * FRAME_ASPECT;
+      w = h * frameAspect;
     } else {
       w = vw;
-      h = w / FRAME_ASPECT;
+      h = w / frameAspect;
     }
     const app = el('app');
     app.style.width = Math.round(w) + 'px';
@@ -523,34 +536,179 @@
   let battleQueue = [];
   let currentBattle = null;
   let battleRoundIndex = -1;
-  let battleTimer = null;
+  let animTimers = []; // every pending setTimeout for the current battle's animation
+  let arenaTokens = { attacker: {}, defender: {} }; // shipId (or 'neutral'/'bonus') -> {elem, countEl, count}
 
-  function shipTallyHtml(counts, bonusRemaining) {
-    if ('neutral' in counts) {
-      return `<div class="garrison-line ${counts.neutral <= 0 ? 'wiped' : ''}"><span>🛡️ Planetary Defense</span><span>${Math.max(0, Math.round(counts.neutral))}</span></div>`;
-    }
-    let rows = '';
-    for (const id of C.SHIP_ORDER) {
-      const n = counts[id] || 0;
-      const def = C.SHIP_TYPES[id];
-      rows += `<div class="garrison-line ${n <= 0 ? 'wiped' : ''}"><span>${def.icon} ${def.name}</span><span>${n}</span></div>`;
-    }
-    if (bonusRemaining > 0.5) rows += `<div class="bt-bonus">+ Class ${currentBattle.className} planetary defenses</div>`;
-    return rows;
+  function pushAnimTimer(id) { animTimers.push(id); return id; }
+  function clearAnimTimers() { animTimers.forEach(clearTimeout); animTimers = []; }
+
+  function makeArenaToken(icon, count, title) {
+    const elem = document.createElement('div');
+    elem.className = 'battle-token';
+    elem.title = title;
+    elem.innerHTML = `<div class="token-icon">${icon}</div><div class="token-count">${count}</div>`;
+    return { elem, countEl: elem.querySelector('.token-count'), count };
   }
 
-  function renderBattleTallies() {
+  function defenderTokenOrder() {
+    return currentBattle.defenderId == null ? ['neutral'] : [...C.SHIP_ORDER, 'bonus'];
+  }
+
+  function buildArena() {
     const b = currentBattle;
-    // Clamp so this is safe to call before round 0 (-1) and after the
-    // last round has already played (== rounds.length).
-    const idx = Math.min(battleRoundIndex, b.rounds.length - 1);
-    const atkCounts = idx < 0 ? b.attackerStart : b.rounds[idx].attackerRemaining;
-    const defCounts = idx < 0 ? b.defenderStart : b.rounds[idx].defenderRemaining;
-    const bonusRemaining = idx < 0
+    const atkEl = el('battleArenaAttacker');
+    const defEl = el('battleArenaDefender');
+    atkEl.innerHTML = '';
+    defEl.innerHTML = '';
+    arenaTokens = { attacker: {}, defender: {} };
+
+    for (const id of C.SHIP_ORDER) {
+      const n = b.attackerStart[id] || 0;
+      if (n <= 0) continue;
+      arenaTokens.attacker[id] = makeArenaToken(C.SHIP_TYPES[id].icon, n, C.SHIP_TYPES[id].name);
+      atkEl.appendChild(arenaTokens.attacker[id].elem);
+    }
+
+    if (b.defenderId == null) {
+      arenaTokens.defender.neutral = makeArenaToken('🛡️', b.defenderStart.neutral || 0, 'Planetary Defense');
+      defEl.appendChild(arenaTokens.defender.neutral.elem);
+    } else {
+      for (const id of C.SHIP_ORDER) {
+        const n = b.defenderStart[id] || 0;
+        if (n <= 0) continue;
+        arenaTokens.defender[id] = makeArenaToken(C.SHIP_TYPES[id].icon, n, C.SHIP_TYPES[id].name);
+        defEl.appendChild(arenaTokens.defender[id].elem);
+      }
+      const bonus = C.CLASS_DEFENSE_BONUS * b.classId;
+      if (bonus > 0.5) {
+        arenaTokens.defender.bonus = makeArenaToken('🛡️', Math.round(bonus), `Class ${b.className} Defense`);
+        defEl.appendChild(arenaTokens.defender.bonus.elem);
+      }
+    }
+  }
+
+  // Snaps every token's displayed count to its true value as of round
+  // `idx` (idx < 0 = pre-battle starting strength). Used both for the
+  // instant Skip path and, mid-animation, as the moment a round's
+  // damage numbers land.
+  function setArenaCounts(idx) {
+    const b = currentBattle;
+    const clampedIdx = Math.min(idx, b.rounds.length - 1);
+    const atkCounts = clampedIdx < 0 ? b.attackerStart : b.rounds[clampedIdx].attackerRemaining;
+    const defCounts = clampedIdx < 0 ? b.defenderStart : b.rounds[clampedIdx].defenderRemaining;
+    const bonusRemaining = clampedIdx < 0
       ? (b.defenderId ? C.CLASS_DEFENSE_BONUS * b.classId : 0)
-      : (b.rounds[idx].defenderBonusRemaining || 0);
-    el('battleAttackerTally').innerHTML = shipTallyHtml(atkCounts, 0);
-    el('battleDefenderTally').innerHTML = shipTallyHtml(defCounts, bonusRemaining);
+      : (b.rounds[clampedIdx].defenderBonusRemaining || 0);
+
+    for (const id of C.SHIP_ORDER) {
+      const tok = arenaTokens.attacker[id];
+      if (!tok) continue;
+      tok.count = atkCounts[id] || 0;
+      tok.countEl.textContent = tok.count;
+      tok.elem.classList.toggle('wiped', tok.count <= 0);
+    }
+    if (b.defenderId == null) {
+      const tok = arenaTokens.defender.neutral;
+      if (tok) {
+        tok.count = Math.max(0, Math.round(defCounts.neutral || 0));
+        tok.countEl.textContent = tok.count;
+        tok.elem.classList.toggle('wiped', tok.count <= 0);
+      }
+    } else {
+      for (const id of C.SHIP_ORDER) {
+        const tok = arenaTokens.defender[id];
+        if (!tok) continue;
+        tok.count = defCounts[id] || 0;
+        tok.countEl.textContent = tok.count;
+        tok.elem.classList.toggle('wiped', tok.count <= 0);
+      }
+      const bonusTok = arenaTokens.defender.bonus;
+      if (bonusTok) {
+        bonusTok.count = Math.max(0, Math.round(bonusRemaining));
+        bonusTok.countEl.textContent = bonusTok.count;
+        bonusTok.elem.classList.toggle('wiped', bonusRemaining <= 0.5);
+      }
+    }
+  }
+
+  function resetArenaAnimClasses() {
+    el('battleClash').classList.remove('flash');
+    el('battleArena').classList.remove('shake');
+    for (const group of [arenaTokens.attacker, arenaTokens.defender]) {
+      for (const tok of Object.values(group)) {
+        tok.elem.classList.remove('lunge-attacker', 'lunge-defender', 'hit');
+        tok.elem.querySelectorAll('.dmg-float').forEach(n => n.remove());
+      }
+    }
+  }
+
+  function spawnDamageFloat(tokenElem, amount) {
+    const dmg = document.createElement('div');
+    dmg.className = 'dmg-float';
+    dmg.textContent = `-${amount}`;
+    tokenElem.appendChild(dmg);
+    pushAnimTimer(setTimeout(() => dmg.remove(), 800));
+  }
+
+  function pulseHit(tok) {
+    tok.elem.classList.remove('hit');
+    void tok.elem.offsetWidth; // reflow so re-adding the class restarts the animation
+    tok.elem.classList.add('hit');
+    pushAnimTimer(setTimeout(() => tok.elem.classList.remove('hit'), 400));
+  }
+
+  // Plays the lunge -> impact -> losses -> explosions sequence for one
+  // round, then schedules the next round. Skip bypasses this entirely
+  // and jumps straight to setArenaCounts.
+  function animateArenaRound(round, idx) {
+    const b = currentBattle;
+    const aliveAttackers = C.SHIP_ORDER.map(id => arenaTokens.attacker[id]).filter(t => t && t.count > 0);
+    const aliveDefenders = defenderTokenOrder().map(id => arenaTokens.defender[id]).filter(t => t && t.count > 0);
+
+    for (const t of aliveAttackers) t.elem.classList.add('lunge-attacker');
+    for (const t of aliveDefenders) t.elem.classList.add('lunge-defender');
+    el('battleClash').classList.add('flash');
+    el('battleArena').classList.add('shake');
+
+    pushAnimTimer(setTimeout(() => {
+      for (const t of aliveAttackers) t.elem.classList.remove('lunge-attacker');
+      for (const t of aliveDefenders) t.elem.classList.remove('lunge-defender');
+      el('battleClash').classList.remove('flash');
+      el('battleArena').classList.remove('shake');
+
+      // Snapshot who's about to die (before setArenaCounts overwrites
+      // counts) so we know which tokens get the explosion treatment.
+      const hits = [];
+      for (const id of C.SHIP_ORDER) {
+        const lost = round.attackerLosses[id] || 0;
+        if (lost > 0 && arenaTokens.attacker[id]) hits.push({ tok: arenaTokens.attacker[id], lost });
+      }
+      if (b.defenderId == null) {
+        const lost = round.defenderLosses.neutral || 0;
+        if (lost > 0 && arenaTokens.defender.neutral) hits.push({ tok: arenaTokens.defender.neutral, lost });
+      } else {
+        for (const id of C.SHIP_ORDER) {
+          const lost = round.defenderLosses[id] || 0;
+          if (lost > 0 && arenaTokens.defender[id]) hits.push({ tok: arenaTokens.defender[id], lost });
+        }
+        const bonusTok = arenaTokens.defender.bonus;
+        if (bonusTok) {
+          const bonusLost = bonusTok.count - (round.defenderBonusRemaining || 0);
+          if (bonusLost > 0.5) hits.push({ tok: bonusTok, lost: Math.round(bonusLost) });
+        }
+      }
+      const newlyWiped = new Set(hits.filter(h => h.tok.count > 0 && h.tok.count - h.lost <= 0).map(h => h.tok));
+
+      setArenaCounts(idx);
+
+      for (const { tok, lost } of hits) {
+        if (!newlyWiped.has(tok)) pulseHit(tok);
+        spawnDamageFloat(tok.elem, lost);
+      }
+      for (const tok of newlyWiped) tok.elem.classList.add('exploding');
+
+      pushAnimTimer(setTimeout(advanceBattleRound, 500));
+    }, 380));
   }
 
   function appendBattleRoundLog(round, index) {
@@ -573,6 +731,7 @@
       if (state.status !== 'active') showEndModal();
       return;
     }
+    clearAnimTimers();
     currentBattle = battleQueue.shift();
     battleRoundIndex = -1;
     el('battleLog').innerHTML = '';
@@ -586,36 +745,37 @@
     el('battleDefenderName').textContent = currentBattle.defenderName;
     el('battleDefenderName').style.color = currentBattle.defenderColor;
 
-    renderBattleTallies();
+    buildArena();
+    setArenaCounts(-1);
     el('battle-modal').classList.remove('hidden');
-    battleTimer = setTimeout(advanceBattleRound, 500);
+    pushAnimTimer(setTimeout(advanceBattleRound, 500));
   }
 
   function advanceBattleRound() {
-    clearTimeout(battleTimer);
     battleRoundIndex++;
     if (battleRoundIndex >= currentBattle.rounds.length) {
       finishBattleDisplay();
       return;
     }
-    appendBattleRoundLog(currentBattle.rounds[battleRoundIndex], battleRoundIndex);
-    renderBattleTallies();
-    battleTimer = setTimeout(advanceBattleRound, 750);
+    const round = currentBattle.rounds[battleRoundIndex];
+    appendBattleRoundLog(round, battleRoundIndex);
+    animateArenaRound(round, battleRoundIndex);
   }
 
   function skipBattle() {
     if (el('battleSkipBtn').hidden) return; // already finished (e.g. auto-advance beat the click)
-    clearTimeout(battleTimer);
+    clearAnimTimers();
+    resetArenaAnimClasses();
     while (battleRoundIndex < currentBattle.rounds.length - 1) {
       battleRoundIndex++;
       appendBattleRoundLog(currentBattle.rounds[battleRoundIndex], battleRoundIndex);
     }
-    renderBattleTallies();
+    setArenaCounts(battleRoundIndex);
     finishBattleDisplay();
   }
 
   function finishBattleDisplay() {
-    clearTimeout(battleTimer);
+    clearAnimTimers();
     const b = currentBattle;
     const won = b.attackerWins;
     const isHumanAttacker = b.attackerId === state.players.find(p => p.isHuman).id;
@@ -636,7 +796,7 @@
   }
 
   function closeBattleModal() {
-    clearTimeout(battleTimer);
+    clearAnimTimers();
     el('battle-modal').classList.add('hidden');
     if (battleQueue.length > 0) {
       showNextBattle();
@@ -770,7 +930,22 @@
     }, { passive: false });
 
     window.addEventListener('resize', () => {
-      if (state) { SC.Render.resize(); SC.Render.clampCamera(state); }
+      if (!state) return;
+      const probe = el('vh-probe');
+      const vw = probe ? probe.clientWidth : window.innerWidth;
+      const vh = probe ? probe.clientHeight : window.innerHeight;
+      const isPortrait = vh >= vw;
+      SC.Render.resize();
+      // A real orientation flip (portrait<->landscape, tablets only —
+      // phones are locked to portrait) changes the frame's shape, not
+      // just its size, so re-fit/re-center the camera rather than only
+      // clamping its existing pan/zoom against the new bounds.
+      if (lastFrameIsPortrait !== null && lastFrameIsPortrait !== isPortrait) {
+        SC.Render.fitCamera(state);
+      } else {
+        SC.Render.clampCamera(state);
+      }
+      lastFrameIsPortrait = isPortrait;
     });
   }
 
@@ -874,7 +1049,15 @@
     }
 
     if (screen.orientation && screen.orientation.lock) {
-      const tryLock = () => screen.orientation.lock('portrait').catch(() => {});
+      // Only phones get locked to portrait — tablets are allowed to
+      // rotate freely between the portrait/landscape frames fitStage()
+      // picks for them.
+      const tryLock = () => {
+        const probe = el('vh-probe');
+        const vw = probe ? probe.clientWidth : window.innerWidth;
+        const vh = probe ? probe.clientHeight : window.innerHeight;
+        if (!isTabletClass(vw, vh)) screen.orientation.lock('portrait').catch(() => {});
+      };
       document.addEventListener('click', tryLock, { once: true });
     }
   }
