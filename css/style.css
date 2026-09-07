@@ -182,7 +182,14 @@ input[type=range]{ width:100%; accent-color:var(--accent); height:34px; }
 }
 
 #map-wrap{ flex:1; position:relative; overflow:hidden; min-height:0; }
-#mapCanvas{ position:absolute; inset:0; width:100%; height:100%; touch-action:none; display:block; }
+#mapCanvas{
+  position:absolute; inset:0; width:100%; height:100%; display:block;
+  /* touch-action stops the browser claiming pans/pinches over the map;
+     the select/callout rules stop iOS turning a slow drag-to-send into
+     a text-selection or copy/paste callout, which cancels the gesture. */
+  touch-action:none;
+  -webkit-user-select:none; user-select:none; -webkit-touch-callout:none;
+}
 
 .toast{
   position:absolute; left:50%; top:14px; transform:translateX(-50%);

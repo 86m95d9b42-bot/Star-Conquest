@@ -768,20 +768,26 @@
   function initInput() {
     const canvas = el('mapCanvas');
 
-    canvas.addEventListener('pointerdown', (e) => {
-      canvas.setPointerCapture(e.pointerId);
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    // Gestures are written against plain (id, clientX, clientY) triples
+    // so the exact same logic can be driven by either Pointer Events or,
+    // on browsers where those never reach the canvas, raw Touch Events
+    // (see the touch fallback below).
+    let touchFallback = false;
+
+    function beginPointer(id, cx, cy) {
+      if (!state) return;
+      pointers.set(id, { x: cx, y: cy });
 
       if (pointers.size === 1) {
         const rect = canvas.getBoundingClientRect();
-        const px = e.clientX - rect.left, py = e.clientY - rect.top;
+        const px = cx - rect.left, py = cy - rect.top;
         const planet = SC.Render.planetAtScreen(px, py, state);
-        downInfo = { x: e.clientX, y: e.clientY, time: performance.now(), planet };
+        downInfo = { x: cx, y: cy, time: performance.now(), planet };
         const human = state.players.find(p => p.isHuman);
         if (planet && planet.owner === human.id && SC.Engine.fleetShipTotal(planet.stationed) > 0) {
           ui.drag = { active: false, fromId: planet.id, px, py };
         } else {
-          panLast = { x: e.clientX, y: e.clientY };
+          panLast = { x: cx, y: cy };
         }
       } else if (pointers.size === 2) {
         ui.drag = null;
@@ -789,11 +795,11 @@
         pinchStartDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
         pinchStartScaleRef = true;
       }
-    });
+    }
 
-    canvas.addEventListener('pointermove', (e) => {
-      if (!pointers.has(e.pointerId)) return;
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    function movePointer(id, cx, cy) {
+      if (!state || !pointers.has(id)) return;
+      pointers.set(id, { x: cx, y: cy });
 
       if (pointers.size === 2) {
         const pts = Array.from(pointers.values());
@@ -810,21 +816,22 @@
 
       if (ui.drag) {
         const rect = canvas.getBoundingClientRect();
-        ui.drag.px = e.clientX - rect.left;
-        ui.drag.py = e.clientY - rect.top;
-        const dx = e.clientX - downInfo.x, dy = e.clientY - downInfo.y;
+        ui.drag.px = cx - rect.left;
+        ui.drag.py = cy - rect.top;
+        const dx = cx - downInfo.x, dy = cy - downInfo.y;
         if (Math.hypot(dx, dy) > 9) ui.drag.active = true;
       } else if (panLast) {
-        const dx = e.clientX - panLast.x, dy = e.clientY - panLast.y;
+        const dx = cx - panLast.x, dy = cy - panLast.y;
         SC.Render.pan(dx, dy);
         SC.Render.clampCamera(state);
-        panLast = { x: e.clientX, y: e.clientY };
+        panLast = { x: cx, y: cy };
       }
-    });
+    }
 
-    function endPointer(e) {
-      pointers.delete(e.pointerId);
+    function endPointer(id, cx, cy) {
+      pointers.delete(id);
       if (pointers.size < 2) pinchStartDist = 0;
+      if (!state) return;
       if (pointers.size === 0) {
         if (ui.drag && ui.drag.active) {
           const target = SC.Render.planetAtScreen(ui.drag.px, ui.drag.py, state);
@@ -832,12 +839,12 @@
           if (target && target.id !== from.id) {
             openFleetModal({ fromId: from.id, toId: target.id });
             if (fleetDraft) {
-              for (const id of C.SHIP_ORDER) fleetDraft.counts[id] = from.stationed[id] || 0;
+              for (const id2 of C.SHIP_ORDER) fleetDraft.counts[id2] = from.stationed[id2] || 0;
               renderFleetModalBody();
             }
           }
         } else if (downInfo) {
-          const dx = e.clientX - downInfo.x, dy = e.clientY - downInfo.y;
+          const dx = cx - downInfo.x, dy = cy - downInfo.y;
           if (Math.hypot(dx, dy) < 9) {
             if (downInfo.planet) openPlanetPanel(downInfo.planet);
             else hidePlanetPanel();
@@ -848,8 +855,66 @@
         downInfo = null;
       }
     }
-    canvas.addEventListener('pointerup', endPointer);
-    canvas.addEventListener('pointercancel', endPointer);
+
+    // ---- Pointer Events (desktop mouse + most mobile browsers) ----
+    canvas.addEventListener('pointerdown', (e) => {
+      if (touchFallback) return;
+      // Capture keeps a drag alive when the finger/cursor leaves the
+      // canvas. Some mobile WebKit builds throw for touch pointer ids,
+      // and that must not take the rest of the gesture down with it.
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* capture is optional */ }
+      beginPointer(e.pointerId, e.clientX, e.clientY);
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      if (touchFallback) return;
+      movePointer(e.pointerId, e.clientX, e.clientY);
+    });
+
+    const onPointerEnd = (e) => {
+      if (touchFallback) return;
+      endPointer(e.pointerId, e.clientX, e.clientY);
+    };
+    canvas.addEventListener('pointerup', onPointerEnd);
+    canvas.addEventListener('pointercancel', onPointerEnd);
+
+    // ---- Touch Events fallback ----
+    // A browser fires pointerdown BEFORE touchstart for the same finger,
+    // so if nothing is registered by the time touchstart arrives, Pointer
+    // Events aren't reaching the canvas (older WebKit / some Android
+    // WebViews) and we drive the identical gesture code from touches
+    // instead. Once that happens, pointer events are ignored for good so
+    // a half-working implementation can't double-handle a gesture.
+    canvas.addEventListener('touchstart', (e) => {
+      if (!touchFallback) {
+        if (pointers.size > 0) return;
+        touchFallback = true;
+      }
+      e.preventDefault();
+      for (const t of e.changedTouches) beginPointer(t.identifier, t.clientX, t.clientY);
+    }, { passive: false });
+
+    canvas.addEventListener('touchmove', (e) => {
+      if (!touchFallback) return;
+      e.preventDefault();
+      for (const t of e.changedTouches) movePointer(t.identifier, t.clientX, t.clientY);
+    }, { passive: false });
+
+    const onTouchEnd = (e) => {
+      if (!touchFallback) return;
+      for (const t of e.changedTouches) endPointer(t.identifier, t.clientX, t.clientY);
+    };
+    canvas.addEventListener('touchend', onTouchEnd);
+    canvas.addEventListener('touchcancel', onTouchEnd);
+
+    // Safari on iOS ignores the viewport's `user-scalable=no`, so a
+    // two-finger pinch over the map zooms the whole page instead of the
+    // galaxy. These WebKit-only gesture events are the reliable way to
+    // stop that, and they're scoped to the canvas so the rest of the UI
+    // can still be pinch-zoomed normally.
+    for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
+      canvas.addEventListener(type, (e) => e.preventDefault(), { passive: false });
+    }
 
     canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
